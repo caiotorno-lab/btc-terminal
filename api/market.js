@@ -1,33 +1,39 @@
 // Vercel Serverless Function — /api/market
-// Fonte primária: Binance (OHLCV diário, sem chave, histórico longo).
-// Fallback: CoinGecko (só fechamento, 365 dias).
-// Índices globais: Yahoo Finance.
+// BTC: Binance (OHLCV) com fallback CoinGecko.
+// Índices: Stooq (CSV aberto, não bloqueia datacenter) com fallback Yahoo.
 
 const UA = {
   "User-Agent":
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
-  Accept: "application/json,text/plain,*/*",
+  Accept: "*/*",
 };
 
 async function getJSON(url) {
   const r = await fetch(url, { headers: UA });
-  if (!r.ok) throw new Error(`${r.status} em ${new URL(url).hostname}`);
+  if (!r.ok) throw new Error(`${r.status}`);
   return r.json();
 }
+async function getText(url) {
+  const r = await fetch(url, { headers: UA });
+  if (!r.ok) throw new Error(`${r.status}`);
+  return r.text();
+}
 
-// ---- Binance: candles diários, paginado ----
+// ---------- Bitcoin ----------
 async function binanceBTC() {
   const out = [];
   let endTime = Date.now();
   for (let page = 0; page < 3; page++) {
-    const url = `https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=1000&endTime=${endTime}`;
-    const rows = await getJSON(url);
-    if (!Array.isArray(rows) || rows.length === 0) break;
-    const mapped = rows.map((k) => ({
-      date: new Date(k[0]).toISOString().slice(0, 10),
-      open: +k[1], high: +k[2], low: +k[3], close: +k[4], volume: +k[5],
-    }));
-    out.unshift(...mapped);
+    const rows = await getJSON(
+      `https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=1000&endTime=${endTime}`
+    );
+    if (!Array.isArray(rows) || !rows.length) break;
+    out.unshift(
+      ...rows.map((k) => ({
+        date: new Date(k[0]).toISOString().slice(0, 10),
+        open: +k[1], high: +k[2], low: +k[3], close: +k[4], volume: +k[5],
+      }))
+    );
     endTime = rows[0][0] - 86400000;
     if (rows.length < 1000) break;
   }
@@ -35,7 +41,6 @@ async function binanceBTC() {
   return out.filter((d) => (seen.has(d.date) ? false : seen.add(d.date)));
 }
 
-// ---- CoinGecko: fallback ----
 async function geckoBTC() {
   const j = await getJSON(
     "https://api.coingecko.com/api/v3/coins/bitcoin/market_chart?vs_currency=usd&days=365&interval=daily"
@@ -61,23 +66,59 @@ async function getBTC() {
   }
 }
 
-// ---- Yahoo Finance ----
-async function getYahoo(symbol, range = "5y") {
+// ---------- Índices: Stooq (CSV) ----------
+// Formato: Date,Open,High,Low,Close,Volume
+async function stooq(symbol) {
+  const csv = await getText(
+    `https://stooq.com/q/d/l/?s=${encodeURIComponent(symbol)}&i=d`
+  );
+  const lines = csv.trim().split("\n");
+  if (lines.length < 50) throw new Error("csv vazio ou curto");
+  const head = lines[0].toLowerCase();
+  if (!head.startsWith("date")) throw new Error("csv inesperado");
+  const out = [];
+  for (let i = 1; i < lines.length; i++) {
+    const p = lines[i].split(",");
+    const close = parseFloat(p[4]);
+    if (!p[0] || Number.isNaN(close)) continue;
+    out.push({ date: p[0], close });
+  }
+  if (out.length < 50) throw new Error("poucos pontos");
+  return out.slice(-1300); // ~5 anos
+}
+
+// ---------- Índices: Yahoo (reserva) ----------
+async function yahoo(symbol) {
   const j = await getJSON(
-    `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${range}&interval=1d`
+    `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=5y&interval=1d`
   );
   const r = j?.chart?.result?.[0];
-  const ts = r?.timestamp;
-  const q = r?.indicators?.quote?.[0];
-  if (!ts || !q?.close) throw new Error("formato inesperado " + symbol);
+  const ts = r?.timestamp, q = r?.indicators?.quote?.[0];
+  if (!ts || !q?.close) throw new Error("formato inesperado");
   return ts
     .map((t, i) => ({ date: new Date(t * 1000).toISOString().slice(0, 10), close: q.close[i] }))
     .filter((p) => p.close != null);
 }
 
+// tenta Stooq, depois Yahoo; devolve o erro de cada tentativa
+async function getIndex(stooqSym, yahooSym) {
+  const tentativas = [];
+  try {
+    return { data: await stooq(stooqSym), via: "Stooq" };
+  } catch (e) {
+    tentativas.push(`stooq(${stooqSym}): ${e.message}`);
+  }
+  try {
+    return { data: await yahoo(yahooSym), via: "Yahoo" };
+  } catch (e) {
+    tentativas.push(`yahoo(${yahooSym}): ${e.message}`);
+  }
+  throw new Error(tentativas.join(" | "));
+}
+
 export default async function handler(req, res) {
   res.setHeader("Cache-Control", "s-maxage=300, stale-while-revalidate=900");
-  const out = { erros: {} };
+  const out = { erros: {}, fontes: {} };
 
   let btc;
   try {
@@ -90,12 +131,23 @@ export default async function handler(req, res) {
   out.ohlc = btc.ohlc;
   if (btc.aviso) out.erros.binance = btc.aviso;
 
-  const idx = [["sp500", "^GSPC"], ["nasdaq", "^IXIC"], ["gold", "GC=F"], ["dxy", "DX-Y.NYB"]];
-  const settled = await Promise.allSettled(idx.map(([, s]) => getYahoo(s)));
+  // [chave, símbolo Stooq, símbolo Yahoo]
+  const idx = [
+    ["sp500", "^spx", "^GSPC"],
+    ["nasdaq", "^ndq", "^IXIC"],
+    ["gold", "xauusd", "GC=F"],
+    ["dxy", "^dxy", "DX-Y.NYB"],
+  ];
+
+  const settled = await Promise.allSettled(idx.map(([, s, y]) => getIndex(s, y)));
   settled.forEach((r, i) => {
     const k = idx[i][0];
-    if (r.status === "fulfilled") out[k] = r.value;
-    else out.erros[k] = String(r.reason?.message || r.reason);
+    if (r.status === "fulfilled") {
+      out[k] = r.value.data;
+      out.fontes[k] = r.value.via;
+    } else {
+      out.erros[k] = String(r.reason?.message || r.reason);
+    }
   });
 
   res.status(200).json(out);
